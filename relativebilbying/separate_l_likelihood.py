@@ -36,6 +36,9 @@ def relby_conversion(parameters, waveform_arguments):
         'phase': parameters['phase'],
         'geocent_time': parameters['geocent_time']}
 
+    # Carry the calibration parameters through: get_binned_detector_response needs them,
+    # and bilby's calibration model silently reuses its last values when they are missing.
+    relby_parameters.update({key: value for key, value in parameters.items() if key.startswith('recalib_')})
     
     relby_parameters['theta_jn'] = xphm.theta_jn_func_op(
         relby_parameters['mass_1'], relby_parameters['mass_2'], relby_parameters['chi_1x'], 
@@ -51,13 +54,29 @@ def relby_conversion(parameters, waveform_arguments):
     return relby_parameters
 
 
+def calibration_factor(ifo, fs, parameters):
+    """
+    Calibration factor of ifo.calibration_model at frequencies fs.
+    Raises if the model's spline parameters are missing from parameters, because bilby's
+    calibration model would otherwise reuse the values from its previous call.
+    """
+    model = ifo.calibration_model
+    calib_params = {key: value for key, value in parameters.items() if key.startswith(model.prefix)}
+    if hasattr(model, 'n_points'):
+        expected = [f'{model.prefix}{kind}_{ii}' for kind in ('amplitude', 'phase') for ii in range(model.n_points)]
+        missing = [key for key in expected if key not in calib_params]
+        if missing:
+            raise KeyError(f'Missing calibration parameters for {ifo.name}: {missing}')
+    return model.get_calibration_factor(fs, **calib_params)
+
+
 def get_binned_detector_response(ifos, parameters, fs, waveform_arguments, mode_array):
 
     parameters['mass_1'], parameters['mass_2'] = bilby.gw.conversion.chirp_mass_and_mass_ratio_to_component_masses(
         parameters['chirp_mass'], parameters['mass_ratio'])
-    print("compute_C_prefactors yet to start")
+
     Cplus, Ccross, hL = xphm.compute_C_prefactors(parameters, fs, waveform_arguments, np.array(mode_array), fs)
-    print("compute_C_prefactors OK")
+
     Fplus = np.array([ifo.antenna_response(parameters['ra'], parameters['dec'], 
         parameters['geocent_time'], parameters['psi'], 'plus') for ifo in ifos])
     Fcross = np.array([ifo.antenna_response(parameters['ra'], parameters['dec'], 
@@ -81,20 +100,9 @@ def get_binned_detector_response(ifos, parameters, fs, waveform_arguments, mode_
     exp_timeshift = np.exp(-1j*2*np.pi*fs*dt_total[:, np.newaxis])
     if hL is not None:
         hL = exp_timeshift[:, np.newaxis, :]*hL[np.newaxis, :, :]
-    calib = np.array([
-        ifo.calibration_model.get_calibration_factor(
-            fs,
-            prefix=f"recalib_{ifo.name}_",
-            **parameters
-        )
-        for ifo in ifos
-    ])
-
-    # ensure shape: (ifo, freq, 1) for HOM modes
-    calib = calib[:, np.newaxis, :]
-
-    # apply to detector response C_{l,m}
-    Ctotal = Ctotal * calib    
+    # Calibration factor per detector, shape (ifo, 1, freq) to broadcast over the modes of Ctotal (ifo, mode, freq)
+    calib = np.array([calibration_factor(ifo, fs, parameters) for ifo in ifos])[:, np.newaxis, :]
+    Ctotal = Ctotal * calib
     return hL, Ctotal 
 
 def lal_f_max(parameters, reference_frequency=50.):
